@@ -3,7 +3,6 @@ name = "libflate_lz77"
 version = "2.3.0"
 edition = "2024"
 description = "LZ77 encoder for libflate crate"
-homepage = "https://github.com/sile/libflate"
 repository = "https://github.com/sile/libflate"
 readme = "README.md"
 keywords = ["lz77"]

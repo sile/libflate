@@ -2,7 +2,6 @@
 name = "libflate"
 version = "2.3.2"
 description = "A Rust implementation of DEFLATE algorithm and related formats (ZLIB, GZIP)"
-homepage = "https://github.com/sile/libflate"
 repository = "https://github.com/sile/libflate"
 readme = "README.md"
 keywords = ["deflate", "gzip", "zlib"]
