@@ -31,6 +31,7 @@ pub struct Decoder<R> {
     header: Option<Header>,
     reader: deflate::Decoder<R>,
     crc32: checksum::Crc32,
+    input_size: u32,
     eos: bool,
 }
 impl<R: Read> Decoder<R> {
@@ -58,6 +59,7 @@ impl<R: Read> Decoder<R> {
             header: None,
             reader: deflate::Decoder::new(inner),
             crc32: checksum::Crc32::new(),
+            input_size: 0,
             eos: false,
         }
     }
@@ -141,11 +143,18 @@ impl<R: Read> Read for Decoder<R> {
                         self.crc32.value(),
                         trailer.crc32()
                     ))
+                } else if cfg!(not(fuzzing)) && trailer.input_size() != self.input_size {
+                    Err(invalid_data_error!(
+                        "ISIZE mismatched: value={}, expected={}",
+                        self.input_size,
+                        trailer.input_size()
+                    ))
                 } else {
                     Ok(0)
                 }
             } else {
                 self.crc32.update(&buf[..read_size]);
+                self.input_size = self.input_size.wrapping_add(read_size as u32);
                 Ok(read_size)
             }
         }
@@ -172,6 +181,62 @@ mod tests {
         encoder.write_all(plain.as_ref()).unwrap();
         let encoded = encoder.finish().into_result().unwrap();
         assert_eq!(decode_all(&encoded).unwrap(), plain);
+    }
+
+    #[test]
+    /// See: https://github.com/sile/libflate/issues/95
+    fn issue_95_isize_is_verified() {
+        let plain = b"Hello World! Hello GZIP!!";
+        let mut encoder =
+            Encoder::new(Vec::new()).expect("creating an in-memory encoder should succeed");
+        encoder
+            .write_all(plain)
+            .expect("writing to an in-memory encoder should succeed");
+        let mut encoded = encoder
+            .finish()
+            .into_result()
+            .expect("finishing an in-memory encoder should succeed");
+        // Corrupt the last 4 bytes (ISIZE) while keeping CRC-32 intact.
+        let n = encoded.len();
+        encoded[n - 4] ^= 0xff;
+        assert!(decode_all(&encoded).is_err());
+    }
+
+    #[test]
+    /// See: https://github.com/sile/libflate/issues/95
+    fn issue_95_isize_is_not_double_counted_on_resume() {
+        // Decode in small chunks so that the trailer is reached only after
+        // several `WouldBlock` retries and partial reads. ISIZE must still be
+        // computed from the decoded bytes exactly once.
+        let plain: Vec<u8> = (0..300u32).map(|i| (i % 251) as u8).collect();
+        let mut encoder =
+            Encoder::new(Vec::new()).expect("creating an in-memory encoder should succeed");
+        encoder
+            .write_all(&plain)
+            .expect("writing to an in-memory encoder should succeed");
+        let encoded = encoder
+            .finish()
+            .into_result()
+            .expect("finishing an in-memory encoder should succeed");
+
+        let mut decoder = Decoder::new(WouldBlockReader::new(&encoded[..]));
+        let mut decoded = Vec::new();
+        let mut chunk = [0; 7];
+        loop {
+            match decoder.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => decoded.extend_from_slice(&chunk[..n]),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e) => panic!("decode failed: {e}"),
+            }
+        }
+        assert_eq!(decoded, plain);
+
+        // Sanity check: the very same stream is rejected once ISIZE is broken.
+        let mut broken = encoded.clone();
+        let n = broken.len();
+        broken[n - 4] ^= 0x01;
+        assert!(decode_all(&broken).is_err());
     }
 
     #[test]
