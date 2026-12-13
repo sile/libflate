@@ -13,11 +13,11 @@ const FIXED_LITERAL_OR_LENGTH_CODE_TABLE: [(u8, Range<u16>, u16); 4] = [
     (8, 280..288, 0b0_1100_0000),
 ];
 
-const BITWIDTH_CODE_ORDER: [usize; 19] = [
+pub(crate) const BITWIDTH_CODE_ORDER: [usize; 19] = [
     16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
 ];
 
-const END_OF_BLOCK: u16 = 256;
+pub(crate) const END_OF_BLOCK: u16 = 256;
 
 const LENGTH_TABLE: [(u16, u8); 29] = [
     (3, 0),
@@ -335,6 +335,34 @@ impl HuffmanCodec for DynamicHuffmanCodec {
             // See https://github.com/sile/libflate/issues/23 for more details.
             distance_counts[0] = 1;
         }
+        if literal_counts[..END_OF_BLOCK as usize]
+            .iter()
+            .all(|&c| c == 0)
+        {
+            // The block carries nothing but the end-of-block symbol (every stream
+            // ends with such a block). A Huffman code over that single symbol is
+            // one 1-bit code, which is incomplete: it leaves half of the code
+            // space unassigned. Strict decoders such as `fdeflate` and Wuffs
+            // reject it (see issue #94).
+            //
+            // Adding one unused literal gives the complete 1-bit code
+            // `{0 => "0", 256 => "1"}`, and symbol 0 is never emitted, so the
+            // decoded output is unchanged.
+            //
+            // Inside this branch no literal below `END_OF_BLOCK` occurs, so
+            // symbol 0 is free to use (it is assigned, not accumulated).
+            //
+            // Giving a frequency of 1 (and no more) is what keeps the header
+            // cheap: with two equally weighted symbols both code lengths are 1,
+            // so the code length sequence holds only `{0, 1}`. That is exactly
+            // what the derived code length code can express as `{1, 18}` (a
+            // literal 1 and a run of zeros), which is complete and needs no
+            // extra literals. A length of 2 or more here (say, from giving a
+            // symbol a larger frequency) would need other code length symbols
+            // and must be re-checked against `build_bitwidth_codes`.
+            debug_assert_eq!(literal_counts[0], 0);
+            literal_counts[0] = 1;
+        }
         Ok(Encoder {
             literal: huffman::EncoderBuilder::from_frequencies(&literal_counts, 15)?,
             distance: huffman::EncoderBuilder::from_frequencies(&distance_counts, 15)?,
@@ -454,6 +482,29 @@ impl HuffmanCodec for DynamicHuffmanCodec {
         )?;
         Ok(Decoder { literal, distance })
     }
+}
+
+/// Reads the code lengths of a dynamic block header, for tests that inspect
+/// the bytes an encoder produced instead of trusting a round trip.
+#[cfg(test)]
+pub(crate) fn read_dynamic_huffman_code_lengths<R>(
+    reader: &mut bit::BitReader<R>,
+    literal_code_count: usize,
+    distance_code_count: usize,
+    bitwidth_code_bitwidthes: &[u8; 19],
+) -> io::Result<Vec<u8>>
+where
+    R: io::Read,
+{
+    let bitwidth_decoder =
+        huffman::DecoderBuilder::from_bitwidthes(bitwidth_code_bitwidthes, None, None)?;
+    let mut bitwidthes = Vec::new();
+    while bitwidthes.len() < literal_code_count + distance_code_count {
+        let code = bitwidth_decoder.decode(reader)?;
+        let last = bitwidthes.last().cloned();
+        bitwidthes.extend(load_bitwidthes(reader, code, last)?);
+    }
+    Ok(bitwidthes)
 }
 
 fn load_bitwidthes<R>(
