@@ -353,19 +353,13 @@ impl Header {
         .map(|e| e.0)
         .sum()
     }
-    fn crc16(&self) -> u16 {
-        let mut crc = checksum::Crc32::new();
-        let mut buf = Vec::new();
-        Header {
-            is_verified: false,
-            ..self.clone()
-        }
-        .write_to(&mut buf)
-        .unwrap();
-        crc.update(&buf);
-        crc.value() as u16
-    }
-    fn write_to<W>(&self, mut writer: W) -> io::Result<()>
+    /// Writes the header bytes that precede the CRC-16 field (RFC 1952 `FHCRC`).
+    ///
+    /// The `FLG` byte is written exactly as it will appear on the wire, i.e.
+    /// including the `FHCRC` bit when `is_verified` is set, as required by
+    /// RFC 1952 (the CRC-16 covers the header up to but not including the
+    /// CRC-16 field itself).
+    fn write_without_crc16<W>(&self, mut writer: W) -> io::Result<()>
     where
         W: io::Write,
     {
@@ -382,6 +376,21 @@ impl Header {
         if let Some(ref x) = self.comment {
             writer.write_all(x.as_bytes_with_nul())?;
         }
+        Ok(())
+    }
+    fn crc16(&self) -> u16 {
+        let mut crc = checksum::Crc32::new();
+        let mut buf = Vec::new();
+        self.write_without_crc16(&mut buf)
+            .expect("writing a GZIP header to a Vec never fails");
+        crc.update(&buf);
+        crc.value() as u16
+    }
+    fn write_to<W>(&self, mut writer: W) -> io::Result<()>
+    where
+        W: io::Write,
+    {
+        self.write_without_crc16(&mut writer)?;
         if self.is_verified {
             writer.write_all(&self.crc16().to_le_bytes())?;
         }
@@ -391,9 +400,11 @@ impl Header {
     where
         R: io::Read,
     {
+        let mut crc16_hasher = checksum::Crc32::new();
         let mut this = HeaderBuilder::new().finish();
         let mut buf = [0; 2 + 1 + 1 + 4 + 1 + 1];
         reader.read_exact(&mut buf)?;
+        crc16_hasher.update(&buf);
         let id = &buf[0..2];
         if id != GZIP_ID {
             return Err(invalid_data_error!(
@@ -416,13 +427,17 @@ impl Header {
         this.compression_level = CompressionLevel::from_u8(buf[8]);
         this.os = Os::from_u8(buf[9]);
         if flags & F_EXTRA != 0 {
-            this.extra_field = Some(ExtraField::read_from(&mut reader)?);
+            let extra_field =
+                ExtraField::read_from(Crc16Reader::new(&mut reader, &mut crc16_hasher))?;
+            this.extra_field = Some(extra_field);
         }
         if flags & F_NAME != 0 {
-            this.filename = Some(read_cstring(&mut reader)?);
+            let filename = read_cstring(Crc16Reader::new(&mut reader, &mut crc16_hasher))?;
+            this.filename = Some(filename);
         }
         if flags & F_COMMENT != 0 {
-            this.comment = Some(read_cstring(&mut reader)?);
+            let comment = read_cstring(Crc16Reader::new(&mut reader, &mut crc16_hasher))?;
+            this.comment = Some(comment);
         }
         // Checksum verification is skipped during fuzzing
         // so that random data from fuzzer can reach actually interesting code.
@@ -431,7 +446,9 @@ impl Header {
             let mut buf = [0; 2];
             reader.read_exact(&mut buf)?;
             let crc = u16::from_le_bytes(buf);
-            let expected = this.crc16();
+            // RFC 1952: the CRC-16 is the low 16 bits of the CRC-32 of all
+            // header bytes preceding the CRC-16 field, exactly as read.
+            let expected = crc16_hasher.value() as u16;
             if crc != expected {
                 return Err(invalid_data_error!(
                     "CRC16 of GZIP header mismatched: value={}, \
@@ -457,6 +474,28 @@ impl Header {
 /// A NUL terminator is still accepted immediately after exactly this many
 /// bytes; any further non-NUL byte is rejected.
 const MAX_HEADER_STRING_LEN: usize = 64 * 1024;
+
+/// A reader that feeds every byte it reads into a CRC-32 hasher.
+///
+/// It is used while parsing a GZIP header so that the CRC-16 (`FHCRC`) can be
+/// computed over the exact header bytes that were read, as required by
+/// RFC 1952 (see issue #95).
+struct Crc16Reader<'a, R> {
+    inner: R,
+    hasher: &'a mut checksum::Crc32,
+}
+impl<'a, R> Crc16Reader<'a, R> {
+    fn new(inner: R, hasher: &'a mut checksum::Crc32) -> Self {
+        Crc16Reader { inner, hasher }
+    }
+}
+impl<R: io::Read> io::Read for Crc16Reader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let read_size = self.inner.read(buf)?;
+        self.hasher.update(&buf[..read_size]);
+        Ok(read_size)
+    }
+}
 
 fn read_cstring<R>(mut reader: R) -> io::Result<CString>
 where
@@ -931,6 +970,7 @@ pub struct Decoder<R> {
     header: Header,
     reader: deflate::Decoder<R>,
     crc32: checksum::Crc32,
+    input_size: u32,
     eos: bool,
 }
 impl<R> Decoder<R>
@@ -1018,6 +1058,7 @@ where
             header,
             reader: deflate::Decoder::new(inner),
             crc32: checksum::Crc32::new(),
+            input_size: 0,
             eos: false,
         }
     }
@@ -1026,6 +1067,7 @@ where
         self.header = header;
         self.reader.reset();
         self.crc32 = checksum::Crc32::new();
+        self.input_size = 0;
         self.eos = false;
     }
 }
@@ -1039,6 +1081,7 @@ where
         } else {
             let read_size = self.reader.read(buf)?;
             self.crc32.update(&buf[..read_size]);
+            self.input_size = self.input_size.wrapping_add(read_size as u32);
             if read_size == 0 {
                 if buf.is_empty() {
                     return Ok(0);
@@ -1054,6 +1097,12 @@ where
                         "CRC32 mismatched: value={}, expected={}",
                         self.crc32.value(),
                         trailer.crc32
+                    ))
+                } else if cfg!(not(fuzzing)) && trailer.input_size != self.input_size {
+                    Err(invalid_data_error!(
+                        "ISIZE mismatched: value={}, expected={}",
+                        self.input_size,
+                        trailer.input_size
                     ))
                 } else {
                     Ok(0)
@@ -1304,6 +1353,104 @@ mod tests {
             let err = Header::read_from(&over_limit[..]).unwrap_err();
             assert_eq!(err.kind(), no_std_io2::io::ErrorKind::InvalidData);
         }
+    }
+
+    #[test]
+    /// See: https://github.com/sile/libflate/issues/95
+    fn issue_95_fhcrc_from_gnu_gzip_is_accepted() {
+        // A gzip member with FHCRC (FLG=0x02) produced by Python's zlib and
+        // accepted by `gzip -t`, decompressing to b"hello".
+        const DATA: &[u8] = b"\x1f\x8b\x08\x02\x00\x00\x00\x00\x00\x03\xa7\x77\xcb\x48\xcd\xc9\xc9\x07\x00\x86\xa6\x10\x36\x05\x00\x00\x00";
+        assert_eq!(
+            decode(DATA).expect("valid FHCRC gzip should decode"),
+            b"hello"
+        );
+    }
+
+    #[test]
+    /// See: https://github.com/sile/libflate/issues/95
+    fn issue_95_fhcrc_encoder_matches_rfc1952() {
+        // The FHCRC must be the low 16 bits of the CRC-32 over all header
+        // bytes preceding it, with FLG exactly as written (including the
+        // FHCRC bit itself).
+        let header = HeaderBuilder::new().verify().finish();
+        let options = EncodeOptions::new().header(header);
+        let mut encoder = Encoder::with_options(Vec::new(), options)
+            .expect("creating an in-memory encoder should succeed");
+        encoder
+            .write_all(b"hello")
+            .expect("writing to an in-memory encoder should succeed");
+        let encoded = encoder
+            .finish()
+            .into_result()
+            .expect("finishing an in-memory encoder should succeed");
+
+        // Recompute the expected CRC-16 over the on-wire header bytes up to
+        // (but excluding) the CRC-16 field itself.
+        let hlen = 10 + 2; // 10-byte fixed header + 2-byte CRC-16
+        let mut crc = crate::checksum::Crc32::new();
+        crc.update(&encoded[..hlen - 2]);
+        let expected = (crc.value() & 0xffff) as u16;
+        let actual = u16::from_le_bytes([encoded[hlen - 2], encoded[hlen - 1]]);
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    /// See: https://github.com/sile/libflate/issues/95
+    fn issue_95_isize_is_verified() {
+        let plain = b"Hello World! Hello GZIP!!";
+        let mut encoded = encode(plain).expect("encoding should succeed");
+        // Corrupt the last 4 bytes (ISIZE) while keeping CRC-32 intact.
+        let n = encoded.len();
+        encoded[n - 4] ^= 0xff;
+        assert!(decode(&encoded).is_err());
+    }
+
+    #[test]
+    /// See: https://github.com/sile/libflate/issues/95
+    fn issue_95_fhcrc_with_all_optional_fields() {
+        fn hex_to_bytes(s: &str) -> Vec<u8> {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("test input is valid hex"))
+                .collect()
+        }
+
+        // FHCRC-only, empty payload (accepted by `gzip -t`).
+        let empty = hex_to_bytes("1f8b0802000000000003a77703000000000000000000");
+        assert_eq!(
+            decode(&empty).expect("empty-payload FHCRC gzip should decode"),
+            b""
+        );
+
+        // FHCRC + FEXTRA + FNAME + FCOMMENT (accepted by `gzip -t`), so the
+        // CRC-16 must cover all of the optional fields as well.
+        let named = hex_to_bytes(
+            "1f8b081e000000000003060041420200787966696c652e747874006120636f6d6d656e74003723cb48cdc9c95728cf2fca49010085114a0d0b000000",
+        );
+        let mut decoder = Decoder::new(&named[..]).expect("valid gzip header should parse");
+        let mut out = Vec::new();
+        decoder
+            .read_to_end(&mut out)
+            .expect("valid gzip stream should decode");
+        assert_eq!(out, b"hello world");
+        let header = decoder.header();
+        assert!(header.is_verified());
+        assert_eq!(
+            header
+                .filename()
+                .expect("FNAME should be present")
+                .to_bytes(),
+            b"file.txt"
+        );
+        assert_eq!(
+            header
+                .comment()
+                .expect("FCOMMENT should be present")
+                .to_bytes(),
+            b"a comment"
+        );
+        assert!(header.extra_field().is_some());
     }
 
     #[test]
