@@ -381,7 +381,8 @@ impl Header {
     fn crc16(&self) -> u16 {
         let mut crc = checksum::Crc32::new();
         let mut buf = Vec::new();
-        self.write_without_crc16(&mut buf).unwrap();
+        self.write_without_crc16(&mut buf)
+            .expect("writing a GZIP header to a Vec never fails");
         crc.update(&buf);
         crc.value() as u16
     }
@@ -1360,7 +1361,10 @@ mod tests {
         // A gzip member with FHCRC (FLG=0x02) produced by Python's zlib and
         // accepted by `gzip -t`, decompressing to b"hello".
         const DATA: &[u8] = b"\x1f\x8b\x08\x02\x00\x00\x00\x00\x00\x03\xa7\x77\xcb\x48\xcd\xc9\xc9\x07\x00\x86\xa6\x10\x36\x05\x00\x00\x00";
-        assert_eq!(decode(DATA).unwrap(), b"hello");
+        assert_eq!(
+            decode(DATA).expect("valid FHCRC gzip should decode"),
+            b"hello"
+        );
     }
 
     #[test]
@@ -1371,9 +1375,15 @@ mod tests {
         // FHCRC bit itself).
         let header = HeaderBuilder::new().verify().finish();
         let options = EncodeOptions::new().header(header);
-        let mut encoder = Encoder::with_options(Vec::new(), options).unwrap();
-        encoder.write_all(b"hello").unwrap();
-        let encoded = encoder.finish().into_result().unwrap();
+        let mut encoder = Encoder::with_options(Vec::new(), options)
+            .expect("creating an in-memory encoder should succeed");
+        encoder
+            .write_all(b"hello")
+            .expect("writing to an in-memory encoder should succeed");
+        let encoded = encoder
+            .finish()
+            .into_result()
+            .expect("finishing an in-memory encoder should succeed");
 
         // Recompute the expected CRC-16 over the on-wire header bytes up to
         // (but excluding) the CRC-16 field itself.
@@ -1389,7 +1399,7 @@ mod tests {
     /// See: https://github.com/sile/libflate/issues/95
     fn issue_95_isize_is_verified() {
         let plain = b"Hello World! Hello GZIP!!";
-        let mut encoded = encode(plain).unwrap();
+        let mut encoded = encode(plain).expect("encoding should succeed");
         // Corrupt the last 4 bytes (ISIZE) while keeping CRC-32 intact.
         let n = encoded.len();
         encoded[n - 4] ^= 0xff;
@@ -1402,27 +1412,44 @@ mod tests {
         fn hex_to_bytes(s: &str) -> Vec<u8> {
             (0..s.len())
                 .step_by(2)
-                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("test input is valid hex"))
                 .collect()
         }
 
         // FHCRC-only, empty payload (accepted by `gzip -t`).
         let empty = hex_to_bytes("1f8b0802000000000003a77703000000000000000000");
-        assert_eq!(decode(&empty).unwrap(), b"");
+        assert_eq!(
+            decode(&empty).expect("empty-payload FHCRC gzip should decode"),
+            b""
+        );
 
         // FHCRC + FEXTRA + FNAME + FCOMMENT (accepted by `gzip -t`), so the
         // CRC-16 must cover all of the optional fields as well.
         let named = hex_to_bytes(
             "1f8b081e000000000003060041420200787966696c652e747874006120636f6d6d656e74003723cb48cdc9c95728cf2fca49010085114a0d0b000000",
         );
-        let mut decoder = Decoder::new(&named[..]).unwrap();
+        let mut decoder = Decoder::new(&named[..]).expect("valid gzip header should parse");
         let mut out = Vec::new();
-        decoder.read_to_end(&mut out).unwrap();
+        decoder
+            .read_to_end(&mut out)
+            .expect("valid gzip stream should decode");
         assert_eq!(out, b"hello world");
         let header = decoder.header();
         assert!(header.is_verified());
-        assert_eq!(header.filename().unwrap().to_bytes(), b"file.txt");
-        assert_eq!(header.comment().unwrap().to_bytes(), b"a comment");
+        assert_eq!(
+            header
+                .filename()
+                .expect("FNAME should be present")
+                .to_bytes(),
+            b"file.txt"
+        );
+        assert_eq!(
+            header
+                .comment()
+                .expect("FCOMMENT should be present")
+                .to_bytes(),
+            b"a comment"
+        );
         assert!(header.extra_field().is_some());
     }
 
