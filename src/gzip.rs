@@ -1397,6 +1397,36 @@ mod tests {
     }
 
     #[test]
+    /// See: https://github.com/sile/libflate/issues/95
+    fn issue_95_fhcrc_with_all_optional_fields() {
+        fn hex_to_bytes(s: &str) -> Vec<u8> {
+            (0..s.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+                .collect()
+        }
+
+        // FHCRC-only, empty payload (accepted by `gzip -t`).
+        let empty = hex_to_bytes("1f8b0802000000000003a77703000000000000000000");
+        assert_eq!(decode(&empty).unwrap(), b"");
+
+        // FHCRC + FEXTRA + FNAME + FCOMMENT (accepted by `gzip -t`), so the
+        // CRC-16 must cover all of the optional fields as well.
+        let named = hex_to_bytes(
+            "1f8b081e000000000003060041420200787966696c652e747874006120636f6d6d656e74003723cb48cdc9c95728cf2fca49010085114a0d0b000000",
+        );
+        let mut decoder = Decoder::new(&named[..]).unwrap();
+        let mut out = Vec::new();
+        decoder.read_to_end(&mut out).unwrap();
+        assert_eq!(out, b"hello world");
+        let header = decoder.header();
+        assert!(header.is_verified());
+        assert_eq!(header.filename().unwrap().to_bytes(), b"file.txt");
+        assert_eq!(header.comment().unwrap().to_bytes(), b"a comment");
+        assert!(header.extra_field().is_some());
+    }
+
+    #[test]
     fn extra_field() {
         let f = ExtraField {
             subfields: vec![ExtraSubField {
