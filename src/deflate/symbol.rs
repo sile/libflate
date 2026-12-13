@@ -351,6 +351,15 @@ impl HuffmanCodec for DynamicHuffmanCodec {
             //
             // Inside this branch no literal below `END_OF_BLOCK` occurs, so
             // symbol 0 is free to use (it is assigned, not accumulated).
+            //
+            // Giving a frequency of 1 (and no more) is what keeps the header
+            // cheap: with two equally weighted symbols both code lengths are 1,
+            // so the code length sequence holds only `{0, 1}`. That is exactly
+            // what the derived code length code can express as `{1, 18}` (a
+            // literal 1 and a run of zeros), which is complete and needs no
+            // extra literals. A length of 2 or more here (say, from giving a
+            // symbol a larger frequency) would need other code length symbols
+            // and must be re-checked against `build_bitwidth_codes`.
             debug_assert_eq!(literal_counts[0], 0);
             literal_counts[0] = 1;
         }
