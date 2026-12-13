@@ -100,6 +100,9 @@ impl Trailer {
     pub fn crc32(&self) -> u32 {
         self.crc32
     }
+    pub fn input_size(&self) -> u32 {
+        self.input_size
+    }
     pub fn read_from<R>(mut reader: R) -> io::Result<Self>
     where
         R: io::Read,
