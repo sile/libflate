@@ -13,7 +13,7 @@ const FIXED_LITERAL_OR_LENGTH_CODE_TABLE: [(u8, Range<u16>, u16); 4] = [
     (8, 280..288, 0b0_1100_0000),
 ];
 
-const BITWIDTH_CODE_ORDER: [usize; 19] = [
+pub(crate) const BITWIDTH_CODE_ORDER: [usize; 19] = [
     16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
 ];
 
@@ -319,6 +319,10 @@ impl HuffmanCodec for FixedHuffmanCodec {
 pub struct DynamicHuffmanCodec;
 impl HuffmanCodec for DynamicHuffmanCodec {
     fn build(&self, symbols: &[Symbol]) -> io::Result<Encoder> {
+        if is_empty_block(symbols) {
+            return build_empty_block_encoder();
+        }
+
         let mut literal_counts = [0; 286];
         let mut distance_counts = [0; 30];
         let mut empty_distance_table = true;
@@ -346,43 +350,22 @@ impl HuffmanCodec for DynamicHuffmanCodec {
     {
         let literal_code_count = cmp::max(257, codec.literal.used_max_symbol().unwrap_or(0) + 1);
         let distance_code_count = cmp::max(1, codec.distance.used_max_symbol().unwrap_or(0) + 1);
+        if codec.literal.used_max_symbol() == Some(END_OF_BLOCK)
+            && codec.distance.used_max_symbol() == Some(0)
+            && codec.literal.lookup(0).width == EMPTY_BLOCK_CODE_LENGTH_BITWIDTH
+            && codec.distance.lookup(0).width == EMPTY_BLOCK_CODE_LENGTH_BITWIDTH
+        {
+            // The empty block built by `build_empty_block_encoder`.
+            return write_literal_bitwidth_huffman_code(
+                writer,
+                literal_code_count,
+                distance_code_count,
+                &EMPTY_BLOCK_CODE_LENGTHS,
+            );
+        }
         let codes = build_bitwidth_codes(codec, literal_code_count, distance_code_count);
 
-        let mut code_counts = [0; 19];
-        for x in &codes {
-            code_counts[x.0 as usize] += 1;
-        }
-        let bitwidth_encoder = huffman::EncoderBuilder::from_frequencies(&code_counts, 7)?;
-
-        let bitwidth_code_count = cmp::max(
-            4,
-            BITWIDTH_CODE_ORDER
-                .iter()
-                .rev()
-                .position(|&i| code_counts[i] != 0 && bitwidth_encoder.lookup(i as u16).width > 0)
-                .map_or(0, |trailing_zeros| 19 - trailing_zeros),
-        ) as u16;
-        writer.write_bits(5, literal_code_count - 257)?;
-        writer.write_bits(5, distance_code_count - 1)?;
-        writer.write_bits(4, bitwidth_code_count - 4)?;
-        for &i in BITWIDTH_CODE_ORDER
-            .iter()
-            .take(bitwidth_code_count as usize)
-        {
-            let width = if code_counts[i] == 0 {
-                0
-            } else {
-                u16::from(bitwidth_encoder.lookup(i as u16).width)
-            };
-            writer.write_bits(3, width)?;
-        }
-        for &(code, bits, extra) in &codes {
-            bitwidth_encoder.encode(writer, u16::from(code))?;
-            if bits > 0 {
-                writer.write_bits(bits, u16::from(extra))?;
-            }
-        }
-        Ok(())
+        write_dynamic_huffman_code(writer, literal_code_count, distance_code_count, &codes)
     }
     fn load<R>(&self, reader: &mut bit::BitReader<R>) -> io::Result<Decoder>
     where
@@ -456,7 +439,155 @@ impl HuffmanCodec for DynamicHuffmanCodec {
     }
 }
 
-fn load_bitwidthes<R>(
+/// The literal/length code used by an empty (end-of-block only) dynamic block.
+///
+/// Symbol 0 and the end-of-block symbol get the 1-bit codes `0` and `1`, so the
+/// code is complete, and the literal/length code count is the lowest value RFC
+/// 1951 permits (`HLIT = 257`).
+const EMPTY_BLOCK_LITERAL_BITWIDTHS: [u8; 257] = {
+    let mut bitwidthes = [0; 257];
+    bitwidthes[END_OF_BLOCK as usize] = 1;
+    bitwidthes[0] = 1;
+    bitwidthes
+};
+
+/// The distance code used by an empty block: a single 1-bit code.
+///
+/// An empty block never emits a distance, but `HDIST` must be at least 1, so
+/// the distance code cannot be truncated to nothing; a single 1-bit symbol is
+/// what a code over one symbol may use at most.
+pub(crate) const EMPTY_BLOCK_DISTANCE_BITWIDTHS: [u8; 1] = [1];
+
+/// The maximum code length that appears in the empty block's code lengths.
+const EMPTY_BLOCK_CODE_LENGTH_BITWIDTH: u8 = 1;
+
+/// The code lengths the empty block's header writes down.
+///
+/// The literal/length code lengths (`HLIT = 257`) followed by the distance code
+/// length (`HDIST = 1`).
+const EMPTY_BLOCK_CODE_LENGTHS: [u8; 258] = {
+    let mut lengths = [0; 258];
+    let mut i = 0;
+    while i < 257 {
+        lengths[i] = EMPTY_BLOCK_LITERAL_BITWIDTHS[i];
+        i += 1;
+    }
+    lengths[257] = EMPTY_BLOCK_DISTANCE_BITWIDTHS[0];
+    lengths
+};
+
+/// Returns `true` if the block contains nothing but the end-of-block symbol.
+///
+/// Such a block is emitted at the end of every stream (`Encoder::finish`) and
+/// whenever there is nothing left to flush.
+fn is_empty_block(symbols: &[Symbol]) -> bool {
+    symbols.iter().all(|s| *s == Symbol::EndOfBlock)
+}
+
+/// Builds the encoder for an empty dynamic block.
+///
+/// With only the end-of-block symbol in use, a length-limited Huffman code
+/// degenerates to the single 1-bit code `0`, which is incomplete (it leaves the
+/// other half of the code space unassigned). RFC 1951 does not clearly allow
+/// this, and strict decoders such as `fdeflate` (used by the `png` crate) and
+/// Wuffs reject it (see issue #94).
+///
+/// A block that only contains the end-of-block symbol carries no information
+/// anyway, so its code tables are fixed here instead of being derived from
+/// frequencies: the literal/length code gets the two-symbol complete code
+/// `{0 => "0", 256 => "1"}`, where symbol 0 is never emitted, and the distance
+/// code gets the single-symbol code `{0 => "0"}`.
+fn build_empty_block_encoder() -> io::Result<Encoder> {
+    Ok(Encoder {
+        literal: huffman::EncoderBuilder::from_bitwidthes(&EMPTY_BLOCK_LITERAL_BITWIDTHS)?,
+        distance: huffman::EncoderBuilder::from_bitwidthes(&EMPTY_BLOCK_DISTANCE_BITWIDTHS)?,
+    })
+}
+
+/// Builds the code length sequence of a complete code that is small enough to
+/// be written literally.
+///
+/// Every code length of a complete code is at most `ceil(log2(symbol_count))`,
+/// so when that fits in 4 bits (4 or fewer symbols) all lengths can be written
+/// as 0..=15 literals (`16`, `17` and `18` are only run-length codes and would
+/// not be needed). Such a code is small enough to be written without deriving
+/// a code length code from frequencies, which keeps the empty block's header
+/// deterministic and, above all, complete.
+fn literal_bitwidth_codes(bitwidthes: &[u8]) -> Vec<(u8, u8, u8)> {
+    bitwidthes.iter().map(|&width| (width, 0, 0)).collect()
+}
+
+/// Writes the header of a dynamic block whose code lengths are all literals.
+fn write_literal_bitwidth_huffman_code<W>(
+    writer: &mut bit::BitWriter<W>,
+    literal_code_count: u16,
+    distance_code_count: u16,
+    bitwidthes: &[u8],
+) -> io::Result<()>
+where
+    W: io::Write,
+{
+    write_dynamic_huffman_code(
+        writer,
+        literal_code_count,
+        distance_code_count,
+        &literal_bitwidth_codes(bitwidthes),
+    )
+}
+
+/// Writes the header of a dynamic block: the code counts, the code length code
+/// and the code lengths of the literal/length and distance codes.
+///
+/// `codes` is the code length sequence, i.e. a list of `(code, extra bits,
+/// extra value)` entries where `0..=15` are code lengths and `16..=18` are the
+/// run-length codes of RFC 1951.
+fn write_dynamic_huffman_code<W>(
+    writer: &mut bit::BitWriter<W>,
+    literal_code_count: u16,
+    distance_code_count: u16,
+    codes: &[(u8, u8, u8)],
+) -> io::Result<()>
+where
+    W: io::Write,
+{
+    let mut code_counts = [0; 19];
+    for x in codes {
+        code_counts[x.0 as usize] += 1;
+    }
+    let bitwidth_encoder = huffman::EncoderBuilder::from_frequencies(&code_counts, 7)?;
+
+    let bitwidth_code_count = cmp::max(
+        4,
+        BITWIDTH_CODE_ORDER
+            .iter()
+            .rev()
+            .position(|&i| code_counts[i] != 0 && bitwidth_encoder.lookup(i as u16).width > 0)
+            .map_or(0, |trailing_zeros| 19 - trailing_zeros),
+    ) as u16;
+    writer.write_bits(5, literal_code_count - 257)?;
+    writer.write_bits(5, distance_code_count - 1)?;
+    writer.write_bits(4, bitwidth_code_count - 4)?;
+    for &i in BITWIDTH_CODE_ORDER
+        .iter()
+        .take(bitwidth_code_count as usize)
+    {
+        let width = if code_counts[i] == 0 {
+            0
+        } else {
+            u16::from(bitwidth_encoder.lookup(i as u16).width)
+        };
+        writer.write_bits(3, width)?;
+    }
+    for &(code, bits, extra) in codes {
+        bitwidth_encoder.encode(writer, u16::from(code))?;
+        if bits > 0 {
+            writer.write_bits(bits, u16::from(extra))?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn load_bitwidthes<R>(
     reader: &mut bit::BitReader<R>,
     code: u16,
     last: Option<u8>,
@@ -537,4 +668,93 @@ fn build_bitwidth_codes(
         }
     }
     codes
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every code of a complete code fills the whole code space.
+    fn assert_complete(bitwidthes: &[u8]) {
+        let max = *bitwidthes.iter().max().expect("no code lengths");
+        let assigned: usize = bitwidthes
+            .iter()
+            .filter(|&&width| width > 0)
+            .map(|&width| 1usize << (max - width))
+            .sum();
+        assert_eq!(
+            assigned,
+            1usize << max,
+            "code is incomplete: {bitwidthes:?}"
+        );
+    }
+
+    /// An empty block used to declare a literal/length code whose only symbol
+    /// was the end-of-block symbol, at length 1. That code is incomplete, and
+    /// strict decoders such as `fdeflate` and Wuffs reject it. See issue #94.
+    #[test]
+    fn empty_block_literal_code_is_complete() {
+        assert_complete(&EMPTY_BLOCK_LITERAL_BITWIDTHS);
+        assert_eq!(EMPTY_BLOCK_LITERAL_BITWIDTHS.len(), 257);
+        assert_eq!(EMPTY_BLOCK_LITERAL_BITWIDTHS[0], 1);
+        assert_eq!(EMPTY_BLOCK_LITERAL_BITWIDTHS[END_OF_BLOCK as usize], 1);
+        // The unused symbol takes the other half of the code space.
+        assert_eq!(
+            EMPTY_BLOCK_LITERAL_BITWIDTHS
+                .iter()
+                .filter(|&&w| w > 0)
+                .count(),
+            2
+        );
+    }
+
+    /// `HDIST` must be at least 1, and an empty block emits no distance at all,
+    /// so a single 1-bit symbol is all the distance code needs to be.
+    #[test]
+    fn empty_block_distance_code_is_a_single_short_code() {
+        assert_eq!(EMPTY_BLOCK_DISTANCE_BITWIDTHS, [1]);
+    }
+
+    /// The header's code length sequence is what the two code tables above
+    /// say.
+    #[test]
+    fn empty_block_code_lengths_match_the_code_tables() {
+        assert_eq!(
+            &EMPTY_BLOCK_CODE_LENGTHS[..257],
+            &EMPTY_BLOCK_LITERAL_BITWIDTHS
+        );
+        assert_eq!(
+            &EMPTY_BLOCK_CODE_LENGTHS[257..],
+            &EMPTY_BLOCK_DISTANCE_BITWIDTHS
+        );
+    }
+
+    /// Two symbols are small enough for the code lengths to be short literals.
+    #[test]
+    fn empty_block_code_lengths_are_written_as_literals() {
+        // All of the empty block's code lengths must be cheap literal 0..=15
+        // values, which is what lets `save` skip the run-length encoding.
+        assert!(matches!(EMPTY_BLOCK_CODE_LENGTH_BITWIDTH, 1..=4));
+        let codes = literal_bitwidth_codes(&EMPTY_BLOCK_CODE_LENGTHS);
+        assert_eq!(codes.len(), EMPTY_BLOCK_CODE_LENGTHS.len());
+        assert!(
+            codes
+                .iter()
+                .all(|&(code, bits, extra)| code <= 15 && bits == 0 && extra == 0)
+        );
+    }
+
+    /// A block that carries data must not be mistaken for an empty one.
+    #[test]
+    fn non_empty_block_is_not_treated_as_empty() {
+        assert!(is_empty_block(&[Symbol::EndOfBlock]));
+        assert!(!is_empty_block(&[
+            Symbol::Code(lz77::Code::Literal(0)),
+            Symbol::EndOfBlock
+        ]));
+        assert!(!is_empty_block(&[Symbol::Code(lz77::Code::Pointer {
+            length: 3,
+            backward_distance: 1
+        })]));
+    }
 }

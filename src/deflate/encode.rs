@@ -431,6 +431,103 @@ mod tests {
     use super::*;
     use no_std_io2::io::{Read as _, Write as _};
 
+    /// Reads the literal/length code lengths of the single dynamic block that
+    /// `Encoder::new(Vec::new()).finish()` emits for empty input, straight out
+    /// of the encoded bytes.
+    fn empty_dynamic_block_literal_bitwidths(encoded: &[u8]) -> Vec<u8> {
+        let mut reader = bit::BitReader::new(encoded);
+        assert!(reader.read_bit().expect("read BFINAL"), "final block");
+        assert_eq!(reader.read_bits(2).expect("read BTYPE"), 0b10);
+
+        let literal_code_count = reader.read_bits(5).expect("read HLIT") as usize + 257;
+        let distance_code_count = reader.read_bits(5).expect("read HDIST") as usize + 1;
+        let bitwidth_code_count = reader.read_bits(4).expect("read HCLEN") as usize + 4;
+
+        let mut bitwidth_bitwidthes = [0; 19];
+        for &i in symbol::BITWIDTH_CODE_ORDER.iter().take(bitwidth_code_count) {
+            bitwidth_bitwidthes[i] = reader.read_bits(3).expect("read code length code") as u8;
+        }
+        let bitwidth_decoder =
+            crate::huffman::DecoderBuilder::from_bitwidthes(&bitwidth_bitwidthes, None, None)
+                .expect("code length code");
+
+        let mut bitwidthes = Vec::new();
+        while bitwidthes.len() < literal_code_count + distance_code_count {
+            let code = bitwidth_decoder.decode(&mut reader).expect("decode length");
+            bitwidthes.extend(
+                symbol::load_bitwidthes(&mut reader, code, bitwidthes.last().cloned())
+                    .expect("length code"),
+            );
+        }
+        assert_eq!(
+            bitwidthes.len(),
+            literal_code_count + distance_code_count,
+            "code lengths overran HLIT + HDIST"
+        );
+
+        let distance = bitwidthes.split_off(literal_code_count);
+        assert_eq!(distance, symbol::EMPTY_BLOCK_DISTANCE_BITWIDTHS);
+        bitwidthes
+    }
+
+    /// Empty input used to produce a final dynamic block whose literal/length
+    /// code had a single symbol (the end-of-block symbol), which strict
+    /// decoders such as `fdeflate` and Wuffs reject. See issue #94.
+    #[test]
+    fn issue_94_empty_final_dynamic_block_is_complete() {
+        let encoded = Encoder::new(Vec::new())
+            .finish()
+            .into_result()
+            .expect("finish");
+
+        let bitwidthes = empty_dynamic_block_literal_bitwidths(&encoded);
+        let max = *bitwidthes.iter().max().expect("no code lengths");
+        let assigned: usize = bitwidthes
+            .iter()
+            .filter(|&&width| width > 0)
+            .map(|&width| 1usize << (max - width))
+            .sum();
+        assert_eq!(
+            assigned,
+            1usize << max,
+            "literal/length code must be complete: {bitwidthes:?}"
+        );
+        assert_eq!(
+            bitwidthes.iter().filter(|&&width| width > 0).count(),
+            2,
+            "expected the end-of-block symbol and one unused literal"
+        );
+
+        // The stream still decodes to nothing.
+        let mut decoded = Vec::new();
+        Decoder::new(&encoded[..])
+            .read_to_end(&mut decoded)
+            .expect("decode");
+        assert!(decoded.is_empty());
+    }
+
+    /// Non-empty input keeps the code derived from the actual symbols.
+    #[test]
+    fn issue_94_non_empty_input_is_unaffected() {
+        let mut encoder = Encoder::new(Vec::new());
+        encoder.write_all(b"a").expect("write");
+        let encoded = encoder.finish().into_result().expect("finish");
+
+        let bitwidthes = empty_dynamic_block_literal_bitwidths(&encoded);
+        // The empty block's fixed code uses symbol 0 as the unused literal; a
+        // block that carries data never encodes symbol 0 unless the input does.
+        assert_eq!(
+            bitwidthes[0], 0,
+            "unexpected unused literal: {bitwidthes:?}"
+        );
+        assert_eq!(bitwidthes[b'a' as usize], bitwidthes[256]);
+        let mut decoded = Vec::new();
+        Decoder::new(&encoded[..])
+            .read_to_end(&mut decoded)
+            .expect("decode");
+        assert_eq!(decoded, b"a");
+    }
+
     #[test]
     fn test_issues_52() {
         // see: https://github.com/sile/libflate/issues/52
