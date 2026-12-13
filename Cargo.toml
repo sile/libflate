@@ -1,6 +1,6 @@
 [package]
 name = "libflate"
-version = "2.3.2"
+version = "2.3.3"
 description = "A Rust implementation of DEFLATE algorithm and related formats (ZLIB, GZIP)"
 repository = "https://github.com/sile/libflate"
 readme = "README.md"
