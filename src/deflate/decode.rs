@@ -220,7 +220,7 @@ mod tests {
             119, 142, 170, 169, 138, 202, 112, 228, 140, 38,
         ];
         let mut bit_reader = crate::bit::BitReader::new(&input[..]);
-        assert_eq!(bit_reader.read_bit().unwrap(), false); // not final block
+        assert!(!bit_reader.read_bit().unwrap()); // not final block
         assert_eq!(bit_reader.read_bits(2).unwrap(), 0b10); // DynamicHuffmanCodec
         DynamicHuffmanCodec.load(&mut bit_reader).unwrap();
     }

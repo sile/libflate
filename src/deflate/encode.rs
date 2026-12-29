@@ -571,7 +571,7 @@ mod tests {
         let mut encoder = Encoder::new(Vec::new());
         for _ in 0..2 {
             for string in &writes {
-                encoder.write(string.as_bytes()).expect("Write failed");
+                encoder.write_all(string.as_bytes()).expect("Write failed");
             }
             encoder.flush().expect("Flush failed");
         }

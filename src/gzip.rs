@@ -1288,10 +1288,7 @@ mod tests {
     fn multi_decode_works() {
         use core::iter;
         let text = b"Hello World!";
-        let encoded: Vec<u8> = iter::repeat(encode(text).unwrap())
-            .take(2)
-            .flat_map(|b| b)
-            .collect();
+        let encoded: Vec<u8> = iter::repeat_n(encode(text).unwrap(), 2).flatten().collect();
         assert_eq!(decode(&encoded).unwrap(), b"Hello World!");
         assert_eq!(decode_multi(&encoded).unwrap(), b"Hello World!Hello World!");
     }
@@ -1323,7 +1320,7 @@ mod tests {
         let data = encode(b"Hello World").unwrap();
         let mut decoder = Decoder::new(&data[..]).unwrap();
         let mut buf = Vec::new();
-        decoder.read(&mut buf).unwrap();
+        let _ = decoder.read(&mut buf).unwrap();
         decoder.read_to_end(&mut buf).unwrap();
         assert_eq!(buf, b"Hello World");
     }
@@ -1337,7 +1334,7 @@ mod tests {
             // accepted and decoded losslessly.
             let mut at_limit = Vec::new();
             at_limit.extend_from_slice(&[0x1f, 0x8b, 0x08, flag, 0, 0, 0, 0, 0, 0x03]);
-            at_limit.extend(core::iter::repeat(b'a').take(MAX));
+            at_limit.extend(core::iter::repeat_n(b'a', MAX));
             at_limit.push(0x00);
             let header = Header::read_from(&at_limit[..]).unwrap();
             let field = if flag == F_NAME {
@@ -1351,7 +1348,7 @@ mod tests {
             // `InvalidData`.
             let mut over_limit = Vec::new();
             over_limit.extend_from_slice(&[0x1f, 0x8b, 0x08, flag, 0, 0, 0, 0, 0, 0x03]);
-            over_limit.extend(core::iter::repeat(b'a').take(MAX + 1));
+            over_limit.extend(core::iter::repeat_n(b'a', MAX + 1));
             over_limit.push(0x00);
             let err = Header::read_from(&over_limit[..]).unwrap_err();
             assert_eq!(err.kind(), no_std_io2::io::ErrorKind::InvalidData);

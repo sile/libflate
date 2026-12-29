@@ -846,7 +846,7 @@ mod tests {
         let mut encoder = Encoder::new(Vec::new()).unwrap();
         for _ in 0..2 {
             for string in &writes {
-                encoder.write(string.as_bytes()).expect("Write failed");
+                encoder.write_all(string.as_bytes()).expect("Write failed");
             }
             encoder.flush().expect("Flush failed");
         }
@@ -875,7 +875,7 @@ mod tests {
                 .unwrap();
         for _ in 0..2 {
             for string in &writes {
-                encoder.write(string.as_bytes()).expect("Write failed");
+                encoder.write_all(string.as_bytes()).expect("Write failed");
             }
             encoder.flush().expect("Flush failed");
         }
@@ -908,7 +908,7 @@ mod tests {
         let data = default_encode(b"Hello World").unwrap();
         let mut decoder = Decoder::new(&data[..]).unwrap();
         let mut buf = Vec::new();
-        decoder.read(&mut buf).unwrap();
+        let _ = decoder.read(&mut buf).unwrap();
         decoder.read_to_end(&mut buf).unwrap();
         assert_eq!(buf, b"Hello World");
     }

@@ -1,4 +1,7 @@
 #[cfg(test)]
+pub(crate) use testonly::*;
+
+#[cfg(test)]
 pub(crate) mod testonly {
     use alloc::vec;
     use alloc::vec::Vec;
@@ -62,5 +65,3 @@ pub(crate) mod testonly {
         Ok(buf)
     }
 }
-#[cfg(test)]
-pub(crate) use testonly::*;

@@ -197,8 +197,8 @@ mod tests {
     fn reader_works() {
         let buf = [0b10100101, 0b11010101];
         let mut reader = BitReader::new(&buf[..]);
-        assert_eq!(reader.read_bit().unwrap(), true);
-        assert_eq!(reader.read_bit().unwrap(), false);
+        assert!(reader.read_bit().unwrap());
+        assert!(!reader.read_bit().unwrap());
         assert_eq!(reader.read_bits(8).unwrap(), 0b01101001);
         assert_eq!(reader.peek_bits_unchecked(3), 0b101);
         assert_eq!(reader.peek_bits_unchecked(3), 0b101);
