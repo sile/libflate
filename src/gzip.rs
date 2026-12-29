@@ -426,6 +426,7 @@ impl Header {
             ));
         }
         let flags = buf[3];
+        this.is_text = flags & F_TEXT != 0;
         this.modification_time = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
         this.compression_level = CompressionLevel::from_u8(buf[8]);
         this.os = Os::from_u8(buf[9]);
@@ -1353,6 +1354,30 @@ mod tests {
             let err = Header::read_from(&over_limit[..]).unwrap_err();
             assert_eq!(err.kind(), no_std_io2::io::ErrorKind::InvalidData);
         }
+    }
+
+    #[test]
+    /// See: https://github.com/sile/libflate/issues/99
+    fn issue_99_ftext_flag_is_read_into_header() {
+        // A gzip member with FTEXT set (FLG=0x01); RFC 1952 section 2.3.1:
+        // "If FTEXT is set, the file is probably ASCII text."
+        const DATA: &[u8] = &[
+            0x1f, 0x8b, 0x08, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0x03, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        let mut decoder = Decoder::new(DATA).unwrap();
+        assert!(decoder.header().is_text());
+        let mut payload = Vec::new();
+        decoder.read_to_end(&mut payload).unwrap();
+        assert!(payload.is_empty());
+    }
+
+    #[test]
+    /// See: https://github.com/sile/libflate/issues/99
+    fn issue_99_ftext_is_cleared_when_flag_not_set() {
+        let encoded = encode(b"Hello World").unwrap();
+        let decoder = Decoder::new(&encoded[..]).unwrap();
+        assert!(!decoder.header().is_text());
     }
 
     #[test]
